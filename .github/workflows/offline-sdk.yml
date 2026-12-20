@@ -1,0 +1,133 @@
+name: Public pinned Rattle offline developer SDK
+'on':
+  push:
+    branches: [offline-sdk-build-3237c1496]
+    paths: [.github/workflows/offline-sdk.yml]
+permissions:
+  contents: write
+concurrency:
+  group: public-rattle-3237c1496
+  cancel-in-progress: false
+jobs:
+  bootstrap-and-smoke:
+    if: github.repository == 'DOUBLEYU-beep/rattle-toolchain-smoke'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      UPSTREAM: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+      RATTLE_SHA: f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+      BAZEL_SHA: 7f775b54bbec487efaf0f49ccda1d2ed02cd34f582edfdd6aeeec76e39ef585c
+    steps:
+      - name: Compile official Rattle, prove public smoke, build offline SDK
+        shell: bash
+        id: build
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          grep -qw avx2 /proc/cpuinfo
+          command -v rustup
+          base=$(sudo mktemp -d /mnt/rattle-public.XXXXXX)
+          sudo chown "$(id -u):$(id -g)" "$base"
+          available=$(df -B1 --output=avail "$base" | tail -1)
+          test "$available" -ge 51539607552 || { echo "::error::Temporary mount needs 48 GiB free"; exit 1; }
+          sudo fallocate -l 24G "$base/swap"
+          sudo chmod 600 "$base/swap"
+          sudo mkswap "$base/swap"
+          sudo swapon "$base/swap"
+          trap 'sudo swapoff "$base/swap" || true' EXIT
+          git init -q "$base/upstream"
+          git -C "$base/upstream" fetch -q --depth=1 https://github.com/anthropics/rattle.git "$UPSTREAM"
+          git -C "$base/upstream" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$base/upstream" rev-parse HEAD)" = "$UPSTREAM"
+          sudo apt-get -o Acquire::Retries=1 update -qq
+          sudo apt-get -o Acquire::Retries=1 install -y -qq build-essential musl-tools
+          ( cd "$base/upstream/antt"; rustup target add x86_64-unknown-linux-musl )
+          cd "$base/upstream/rattle"
+          test "$(cat .bazelversion)" = 9.3.1
+          curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 20 --max-time 180 \
+            https://github.com/bazelbuild/bazel/releases/download/9.3.1/bazel-9.3.1-linux-x86_64 -o "$base/bazel"
+          printf '%s  %s\n' "$BAZEL_SHA" "$base/bazel" | sha256sum --strict -c -
+          chmod 700 "$base/bazel"
+          JOBS=4 CARGO_BUILD_JOBS=4 timeout --kill-after=2m 300m ./bootstrap.sh
+          test "$(stat -c %s build/rattle)" = 111869920
+          printf '%s  %s\n' "$RATTLE_SHA" build/rattle | sha256sum --strict -c -
+          printf 'hello\n' > "$base/input"
+          timeout --kill-after=20s 15m "$base/bazel" --batch --output_user_root="$base/bazel-sdk" \
+            run --jobs=4 //tests/programs/cat < "$base/input" > "$base/actual"
+          cmp "$base/input" "$base/actual"
+          timeout --kill-after=20s 15m "$base/bazel" --batch --output_user_root="$base/bazel-sdk" \
+            build --jobs=4 --output_groups=code //library/{core,os,access,global,alloc,heap,std}
+          timeout --kill-after=10s 5m ./bootstrap/notices.sh
+          test -d build/notices
+          test -n "$(find build/notices -type f -print -quit)"
+          sdk="$base/sdk"
+          install -Dm755 build/rattle "$sdk/bin/rattle"
+          install -Dm644 "$base/upstream/LICENSE" "$sdk/LICENSE"
+          install -Dm644 "$base/upstream/NOTICE" "$sdk/NOTICE"
+          mkdir "$sdk/notices"
+          cp -aL build/notices/. "$sdk/notices/"
+          test -z "$(find "$sdk/notices" ! -type f ! -type d -print -quit)"
+          printf '%s\n' "$UPSTREAM" > "$sdk/UPSTREAM_COMMIT"
+          printf '%s\n' \
+            "Compiler built from public source only (see UPSTREAM_COMMIT and SHA256SUMS)." \
+            "Public upstream proved cat passed separately; this minimal SDK ships dev code outputs only." \
+            "No proof cache, product code, product assets, or private data included." > "$sdk/README.txt"
+          lib_rel=toolchain/root/bazel-out/k8-fastbuild/bin/library
+          for crate in core os access global alloc heap std; do
+            for ext in rti rtc rtb rtg rto rts; do
+              src="bazel-bin/library/$crate/$crate.$ext"
+              if test -s "$src"; then
+                install -Dm644 "$src" "$sdk/$lib_rel/$crate/$crate.$ext"
+              fi
+            done
+            for ext in rti rtc rtg rto; do test -s "$sdk/$lib_rel/$crate/$crate.$ext"; done
+          done
+          ( cd "$sdk"; LC_ALL=C find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum ) > "$base/SHA256SUMS"
+          install -m644 "$base/SHA256SUMS" "$sdk/SHA256SUMS"
+          archive="$base/rattle-3237c1496-linux-x86_64-dev.tar.zst"
+          (cd "$sdk"; tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - .) | zstd -q -T2 -10 -o "$archive"
+          # Ordinary Git only: cap file at 48 MiB, no artifacts, Packages, LFS, or release asset.
+          test "$(stat -c %s "$archive")" -le 50331648
+          check="$base/clean-check"
+          mkdir -p "$check/sdk" "$check/home"
+          tar -I zstd -xf "$archive" -C "$check/sdk"
+          ( cd "$check/sdk"; sha256sum --strict -c SHA256SUMS > "$base/sdk-check.txt" )
+          printf '#![dialect(Rust)]\nfn main() -> u8 { 17 }\n' > "$check/probe.rt"
+          libs=()
+          for crate in core os access heap global alloc std; do
+            libs+=("$crate=$check/sdk/$lib_rel/$crate/$crate.rti")
+          done
+          env -i HOME="$check/home" PATH=/usr/bin:/bin timeout 90s "$check/sdk/bin/rattle" build \
+            --unproved --crate-name probe --output "$check/probe" \
+            --library-crates core,os,access,heap,global,alloc,std \
+            "${libs[@]}" "probe=$check/probe.rt,core,std"
+          status=0
+          env -i PATH=/usr/bin:/bin timeout 5s "$check/probe" || status=$?
+          test "$status" = 17
+          (cd "$base"; sha256sum "$(basename "$archive")" > SDK-SHA256.txt)
+          printf 'sdk_base=%s\narchive=%s\n' "$base" "$archive" >> "$GITHUB_OUTPUT"
+          printf 'Verified official compiler + proved upstream cat + clean extracted SDK diagnostic (exit 17).\n' >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep only public SDK on a dedicated ordinary-Git branch
+        shell: bash
+        env:
+          SDK_BASE: ${{ steps.build.outputs.sdk_base }}
+          SDK_ARCHIVE: ${{ steps.build.outputs.archive }}
+          REPO_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = DOUBLEYU-beep/rattle-toolchain-smoke
+          work=$(mktemp -d)
+          git -C "$work" init -q
+          git -C "$work" config user.name 'github-actions[bot]'
+          git -C "$work" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          install -m644 "$SDK_ARCHIVE" "$work/$(basename "$SDK_ARCHIVE")"
+          install -m644 "$SDK_BASE/SDK-SHA256.txt" "$work/SDK-SHA256.txt"
+          printf '%s\n' \
+            'Only public Rattle compiler and standard-library outputs built from upstream 3237c1496.' \
+            'See archive for upstream licenses, notices, and exact hashes. This is a developer SDK.' > "$work/README.txt"
+          (cd "$work"; sha256sum --strict -c SDK-SHA256.txt )
+          git -C "$work" add -- README.txt SDK-SHA256.txt "$(basename "$SDK_ARCHIVE")"
+          git -C "$work" -c commit.gpgsign=false commit -qm 'Store verified public Rattle developer SDK'
+          git -C "$work" -c "http.extraHeader=Authorization: Bearer $REPO_TOKEN" \
+            push "https://github.com/$GITHUB_REPOSITORY.git" HEAD:refs/heads/offline-sdk-3237c1496
+          printf 'Public SDK branch: offline-sdk-3237c1496 (normal Git; no Actions artifact upload).\n' >> "$GITHUB_STEP_SUMMARY"
